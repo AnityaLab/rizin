@@ -19,8 +19,8 @@ typedef struct basefind_addresses_t {
 
 typedef struct basefind_data_t {
 	ut32 score;
-	ut64 start;
-	ut64 end;
+	ut64 start; ///< Candidate base address
+	ut64 size; ///< Size of the file mapped at the candidate base address
 	BaseFindArray *array;
 	RzAtomicBool *loop;
 } BaseFindData;
@@ -28,8 +28,9 @@ typedef struct basefind_data_t {
 typedef struct basefind_thread_data_t {
 	ut32 id;
 	ut64 current;
-	ut64 base_start;
-	ut64 base_end;
+	ut64 base_start; ///< First candidate base address of the thread (aligned)
+	ut64 base_end; ///< End of the thread interval (exclusive)
+	ut64 n_candidates; ///< Number of candidates in the thread interval
 	ut64 alignment;
 	ut64 io_size;
 	ut32 score_min;
@@ -192,7 +193,7 @@ static bool basefind_pointer_map_iter(BaseFindData *bfd, const ut64 address, con
 	if (!rz_atomic_bool_get(bfd->loop)) {
 		return false;
 	}
-	if (address < bfd->start || address >= bfd->end) {
+	if (address < bfd->start || address - bfd->start >= bfd->size) {
 		return true;
 	}
 	ut64 offset = address - bfd->start;
@@ -220,18 +221,20 @@ static void *basefind_thread_runner(BaseFindThreadData *bftd) {
 	RzAtomicBool *loop = bftd->loop;
 	RzBaseFindScore *pair = NULL;
 	BaseFindData bfd;
-	ut64 base;
+	ut64 idx = 0;
 
 	bfd.array = bftd->array;
 	bfd.loop = loop;
-	for (base = bftd->base_start; base < bftd->base_end; base += bftd->alignment) {
+	bfd.size = bftd->io_size;
+	for (; idx < bftd->n_candidates; ++idx) {
 		if (!rz_atomic_bool_get(loop)) {
 			break;
 		}
+		// cannot overflow: the last candidate is lower than the end of the search range.
+		ut64 base = bftd->base_start + (idx * bftd->alignment);
 		bftd->current = base;
 		bfd.score = 0;
 		bfd.start = base;
-		bfd.end = base + bftd->io_size;
 		ht_uu_foreach(bftd->pointers, (HtUUForeachCallback)basefind_pointer_map_iter, &bfd);
 
 		if (bfd.score < bftd->score_min) {
@@ -257,13 +260,16 @@ static void *basefind_thread_runner(BaseFindThreadData *bftd) {
 		RZ_LOG_DEBUG("basefind: possible candidate at 0x%016" PFMT64x " with score of %u\n", base, bfd.score);
 		rz_th_lock_leave(bftd->lock);
 	}
-	bftd->current = base;
+	bftd->current = idx < bftd->n_candidates ? bftd->base_start + (idx * bftd->alignment) : bftd->base_end;
 
 	return NULL;
 }
 
 static void basefind_set_thread_info(BaseFindThreadData *bftd, RzBaseFindThreadInfo *th_info, ut32 thread_idx) {
-	ut32 percentage = ((bftd->current - bftd->base_start) * 100) / (bftd->base_end - bftd->base_start);
+	// each thread has at least one candidate, thus base_end is always greater than base_start.
+	// the computation is done as double to avoid overflows on large intervals.
+	double done = (double)(bftd->current - bftd->base_start);
+	ut32 percentage = (ut32)((done * 100.0) / (double)(bftd->base_end - bftd->base_start));
 	if (percentage > 100) {
 		percentage = 100;
 	}
@@ -327,6 +333,11 @@ static inline bool create_thread_interval(RzThreadPool *pool, BaseFindThreadData
  * These addresses are then compared with the strings and a variable base address which is increased
  * over time by opt.alignment.
  *
+ * Every candidate base address is a multiple of opt.alignment within [opt.start_address, opt.end_address),
+ * thus the search begins at opt.start_address rounded up to opt.alignment. The candidates are split evenly
+ * between the threads, which never exceed the number of candidates; the result does not depend on the
+ * number of threads.
+ *
  * The scores are added to the result list with the associated base address if their score are higher
  * than opt.min_score, otherwise they are ignored.
  *
@@ -377,6 +388,24 @@ RZ_API RZ_OWN RzList /*<RzBaseFindScore *>*/ *rz_basefind(RZ_NONNULL RzCore *cor
 			RZ_BASEFIND_BASE_ALIGNMENT);
 	}
 
+	// every candidate is a multiple of the alignment, thus the first one is the start address rounded up.
+	if (base_start % alignment) {
+		ut64 padding = alignment - (base_start % alignment);
+		if (UT64_ADD_OVFCHK(base_start, padding) || base_start + padding >= base_end) {
+			RZ_LOG_ERROR("basefind: there is no address aligned to 0x%" PFMT64x " between the start and end address.\n", alignment);
+			return NULL;
+		}
+		base_start += padding;
+	}
+
+	// number of aligned candidates in [base_start, base_end); it is always at least 1.
+	ut64 n_candidates = ((base_end - base_start - 1) / alignment) + 1;
+	ut64 n_threads = rz_th_max_threads(options->max_threads);
+	if (n_threads > n_candidates) {
+		// every thread must have at least one candidate to check.
+		n_threads = n_candidates;
+	}
+
 	// Copy RzBin string search configuration.
 	RzBinStringSearchOpt opt = core->bin->str_search_cfg;
 
@@ -401,7 +430,7 @@ RZ_API RZ_OWN RzList /*<RzBaseFindScore *>*/ *rz_basefind(RZ_NONNULL RzCore *cor
 		goto rz_basefind_end;
 	}
 
-	pool = rz_th_pool_new(options->max_threads);
+	pool = rz_th_pool_new((RzThreadNCores)n_threads);
 	if (!pool) {
 		RZ_LOG_ERROR("basefind: cannot allocate thread pool.\n");
 		goto rz_basefind_end;
@@ -416,8 +445,11 @@ RZ_API RZ_OWN RzList /*<RzBaseFindScore *>*/ *rz_basefind(RZ_NONNULL RzCore *cor
 
 	RZ_LOG_VERBOSE("basefind: using %u threads\n", (ut32)pool_size);
 
+	// splits the candidates evenly: the first (n_candidates % pool_size) threads check one more.
 	ut64 io_size = rz_io_size(core->io);
-	ut64 sector_size = (((base_end - base_start) + pool_size - 1) / pool_size);
+	ut64 per_thread = n_candidates / pool_size;
+	ut64 remainder = n_candidates % pool_size;
+	ut64 first = 0;
 	for (size_t i = 0; i < pool_size; ++i) {
 		BaseFindThreadData *bftd = RZ_NEW(BaseFindThreadData);
 		if (!bftd) {
@@ -426,9 +458,11 @@ RZ_API RZ_OWN RzList /*<RzBaseFindScore *>*/ *rz_basefind(RZ_NONNULL RzCore *cor
 			goto rz_basefind_end;
 		}
 		bftd->alignment = alignment;
-		bftd->base_start = base_start + (sector_size * i);
+		bftd->n_candidates = per_thread + (i < remainder ? 1 : 0);
+		bftd->base_start = base_start + (first * alignment);
 		bftd->current = bftd->base_start;
-		bftd->base_end = bftd->base_start + sector_size;
+		first += bftd->n_candidates;
+		bftd->base_end = first < n_candidates ? base_start + (first * alignment) : base_end;
 		bftd->score_min = options->min_score;
 		bftd->io_size = io_size;
 		bftd->lock = lock;

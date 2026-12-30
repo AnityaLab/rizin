@@ -124,8 +124,105 @@ int test_rz_basefind_no_core_load(void) {
 	mu_end;
 }
 
+static bool basefind_scores_equal(const RzList /*<RzBaseFindScore *>*/ *a, const RzList /*<RzBaseFindScore *>*/ *b) {
+	if (rz_list_length(a) != rz_list_length(b)) {
+		return false;
+	}
+	for (ut32 i = 0; i < rz_list_length(a); i++) {
+		const RzBaseFindScore *sa = rz_list_get_n(a, i);
+		const RzBaseFindScore *sb = rz_list_get_n(b, i);
+		if (sa->candidate != sb->candidate || sa->score != sb->score) {
+			return false;
+		}
+	}
+	return true;
+}
+
+typedef struct {
+	ut64 start; ///< start address of the search
+	ut64 end; ///< end address of the search
+	bool valid; ///< false when a thread interval is unaligned or out of the search range
+} BaseFindIntervals;
+
+static bool test_basefind_callback_intervals(const RzBaseFindThreadInfo *th_info, void *user) {
+	BaseFindIntervals *intervals = user;
+	if (th_info->begin_address % RZ_BASEFIND_BASE_ALIGNMENT ||
+		th_info->begin_address < intervals->start ||
+		th_info->begin_address >= th_info->end_address ||
+		th_info->end_address > intervals->end) {
+		intervals->valid = false;
+	}
+	return true;
+}
+
+int test_rz_basefind_threads(void) {
+	// the number of candidates (0xa000) is not a multiple of these thread counts.
+	static const RzThreadNCores threads[] = { 3, 7, 13 };
+	RzBaseFindOpt options;
+	RzListIter *it = NULL;
+	RzBaseFindScore *score = NULL;
+	RzCore *core = rz_core_new();
+	rz_core_file_open_load(core, "bins/firmware/stm32f103-dapboot-v1.20-bluepill.bin", 0, RZ_PERM_R, false);
+
+	basefind_options_set_valid(&options);
+	options.start_address = 0x06000000;
+	options.end_address = 0x10000000;
+	RzList *expected = rz_basefind(core, &options);
+	mu_assert_notnull(expected, "single thread search");
+	mu_assert_eq(rz_list_length(expected), 1, "single thread candidates");
+	score = rz_list_first_val(expected);
+	mu_assert_eq(score->candidate, 0x08000000, "best candidate");
+	mu_assert_eq(score->score, 4, "best score");
+
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(threads); i++) {
+		BaseFindIntervals intervals = { options.start_address, options.end_address, true };
+		options.max_threads = threads[i];
+		options.callback = test_basefind_callback_intervals;
+		options.user = &intervals;
+		RzList *result = rz_basefind(core, &options);
+		mu_assert_notnull(result, "multi thread search");
+		mu_assert_true(intervals.valid, "thread intervals are aligned and within the search range");
+		rz_list_foreach (result, it, score) {
+			mu_assert_eq(score->candidate % RZ_BASEFIND_BASE_ALIGNMENT, 0, "candidate is aligned");
+		}
+		mu_assert_true(basefind_scores_equal(expected, result), "same candidates with any thread count");
+		rz_list_free(result);
+	}
+	rz_list_free(expected);
+
+	// more threads than candidates: 0x08000000 is the only one between start and end.
+	basefind_options_set_valid(&options);
+	options.start_address = 0x07ffff01;
+	options.end_address = 0x08000001;
+	options.max_threads = 4;
+	RzList *result = rz_basefind(core, &options);
+	mu_assert_notnull(result, "unaligned start address");
+	mu_assert_eq(rz_list_length(result), 1, "one candidate");
+	score = rz_list_first_val(result);
+	mu_assert_eq(score->candidate, 0x08000000, "start address rounded up to the alignment");
+	rz_list_free(result);
+
+	// no aligned address between start and end
+	basefind_options_set_valid(&options);
+	options.start_address = 0x08000001;
+	options.end_address = 0x08000fff;
+	result = rz_basefind(core, &options);
+	mu_assert_null(result, "no aligned candidate");
+
+	// the start address rounded up overflows
+	basefind_options_set_valid(&options);
+	options.start_address = UT64_MAX - 1;
+	options.end_address = UT64_MAX;
+	result = rz_basefind(core, &options);
+	mu_assert_null(result, "aligned start address overflows");
+
+	rz_core_free(core);
+	mu_end;
+}
+
 int all_tests() {
 	mu_run_test(test_rz_basefind_no_core_load);
+	mu_run_test(test_rz_basefind_threads);
 	mu_run_test(test_rz_basefind_no_callback);
 	mu_run_test(test_rz_basefind_with_callbacks);
 	return tests_passed != tests_run;
